@@ -13,7 +13,9 @@ param(
     [string]$ElevatedJunk,     # 要用系統管理員權限清的垃圾檔類別，用逗號分開
     [string]$CleanName,       # 從「還沒刪乾淨」通知打開時，要掃描的程式
     [string]$CleanKeywords,
-    [string]$CleanKey
+    [string]$CleanKey,
+    [string]$CleanLocation,
+    [string]$CleanKind
 )
 
 $ErrorActionPreference = 'Continue'
@@ -25,7 +27,7 @@ $CorePath = Join-Path $PSScriptRoot 'CleanerCore.ps1'
 # ------------------------------------------------------------
 function Start-Elevated {
     $extra = @()
-    if ($CleanName) { $extra = @('-CleanName', "`"$CleanName`"", '-CleanKeywords', "`"$CleanKeywords`"", '-CleanKey', "`"$CleanKey`"") }
+    if ($CleanName) { $extra = @('-CleanName', "`"$CleanName`"", '-CleanKeywords', "`"$CleanKeywords`"", '-CleanKey', "`"$CleanKey`"", '-CleanLocation', "`"$($CleanLocation.TrimEnd('\'))`"", '-CleanKind', "`"$CleanKind`"") }
     Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ErrorAction Stop -ArgumentList (@(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', "`"$AppScript`"", '-NoElevate') + $extra)
 }
@@ -1903,7 +1905,7 @@ $watchTimer.Add_Tick({
         foreach ($g in $gone) { [void]$script:Programs.Remove($g) }
         Update-ProgramSummary
         # 解除安裝完成 → 不用再問，直接接著掃殘留
-        Start-Scan $w.Keywords $w.Name "「$($w.Name)」已經解除安裝，正在找它留下的東西…" $w.Key
+        Start-Scan $w.Keywords $w.Name "「$($w.Name)」已經解除安裝，正在找它留下的東西…" $w.Key $w.Location
     })
 
 # --- 搜尋：清單裡找不到時，直接提供「用這個名稱找殘留」 ---
@@ -1969,7 +1971,7 @@ function Invoke-Uninstaller([string]$Cmd) {
 # 一鍵徹底移除：官方解除安裝 → 等它完成 → 自動掃描殘留 → 使用者確認後清除
 function Start-Purge($p) {
     if (-not $p) { return }
-    if (-not (Test-NeedsUninstall $p)) { Start-Scan $p.Keywords $p.Name '' $p.RegKey; return }
+    if (-not (Test-NeedsUninstall $p)) { Start-Scan $p.Keywords $p.Name '' $p.RegKey $p.Location; return }
     $ok = Show-Message "徹底移除「$($p.Name)」？`n`n先跑它自己的解除安裝，完成後會自動找殘留。" 'Question' 'OKCancel'
     if ($ok -ne 'OK') { return }
     try { Invoke-Uninstaller $p.Command } catch { Show-Error $_; return }
@@ -1980,11 +1982,12 @@ function Start-Purge($p) {
     $ui.ResultTitle.Text = $p.Name
     $ui.RemoveBar.Visibility = 'Collapsed'
     Show-RemoveView 'results'
-    $script:WaitFor = @{ Keywords = $p.Keywords; Name = $p.Name; Key = $p.RegKey }
+    $script:WaitFor = @{ Keywords = $p.Keywords; Name = $p.Name; Key = $p.RegKey; Location = $p.Location }
+    $script:ScanRegKey = $p.RegKey; $script:ScanLocation = $p.Location; $script:ScanForText = $p.Keywords   # 等待中按「重新掃描」也是這個程式
     Set-ResultState $script:G.Wait "等「$($p.Name)」解除安裝完成…" '#5B4BFF' $true
     Set-Status "已開啟「$($p.Name)」的官方解除安裝程式"
     if ($p.RegKey) {
-        $script:Watch = @{ Key = $p.RegKey; Name = $p.Name; Keywords = $p.Keywords; Until = (Get-Date).AddMinutes(30) }
+        $script:Watch = @{ Key = $p.RegKey; Name = $p.Name; Keywords = $p.Keywords; Location = $p.Location; Until = (Get-Date).AddMinutes(30) }
         Set-ClarityBusy $p.RegKey   # 告訴背景小幫手：這是 Clarity 自己在移除，不用另外提醒
         $watchTimer.Start()
     }
@@ -1993,7 +1996,7 @@ $ui.BtnWaitDone.Add_Click({
         $w = $script:WaitFor
         $script:Watch = $null
         $script:ProgramsLoadedAt = [datetime]::MinValue
-        if ($w) { Start-Scan $w.Keywords $w.Name '' $w.Key }
+        if ($w) { Start-Scan $w.Keywords $w.Name '' $w.Key $w.Location }
     })
 $ui.BtnWaitCancel.Add_Click({
         $script:Watch = $null
@@ -2003,6 +2006,12 @@ $ui.BtnWaitCancel.Add_Click({
     })
 
 # --- 「還沒刪乾淨」提醒（背景小幫手發現在別處移除的程式還有殘留） ---
+# 舊通知的目標：通知之後又裝回來（解除安裝紀錄又出現，或被刪的程式資料夾又出現）就不能再當成殘留
+function Get-AlertTarget([string]$Key, [string]$Location, [string]$Kind) {
+    if ($Key -and $Key -like 'HKEY_*' -and (Test-Path -LiteralPath "Registry::$Key")) { return @('', '') }
+    if ($Kind -eq 'DIR' -and $Location -and (Test-Path -LiteralPath $Location)) { return @('', '') }
+    @($Key, $Location)
+}
 function Update-AlertBanner {
     $a = @(Get-LeftoverAlerts)
     if (-not $a.Count) { $ui.AlertBanner.Visibility = 'Collapsed'; $script:Alert = $null; return }
@@ -2019,7 +2028,8 @@ $ui.BtnAlertClean.Add_Click({
         if (-not $a) { return }
         Remove-LeftoverAlert $a.Key
         Update-AlertBanner
-        Start-Scan $a.Keywords $a.Name '' $a.Key
+        $t = Get-AlertTarget "$($a.Key)" "$($a.Location)" "$($a.Kind)"
+        Start-Scan $a.Keywords $a.Name '' $t[0] $t[1]
     })
 $ui.BtnAlertIgnore.Add_Click({
         if ($script:Alert) { Remove-LeftoverAlert $script:Alert.Key }
@@ -2028,7 +2038,7 @@ $ui.BtnAlertIgnore.Add_Click({
 
 $ui.BtnProgRemove.Add_Click({ try { Start-Purge $ui.ProgramGrid.SelectedItem } catch { Show-Error $_ } })
 $ui.ProgramGrid.Add_MouseDoubleClick({ try { Start-Purge $ui.ProgramGrid.SelectedItem } catch { Show-Error $_ } })
-$ui.BtnProgScan.Add_Click({ $p = $ui.ProgramGrid.SelectedItem; if ($p) { Start-Scan $p.Keywords $p.Name '' $p.RegKey } })
+$ui.BtnProgScan.Add_Click({ $p = $ui.ProgramGrid.SelectedItem; if ($p) { Start-Scan $p.Keywords $p.Name '' $p.RegKey $p.Location } })
 
 # --- 掃描結果 ---
 $script:Leftovers = $null
@@ -2042,20 +2052,21 @@ function Update-SelSummary {
 }
 
 # Keywords 為空時用右上角關鍵字框的內容（給「重新掃描」用）
-function Start-Scan([string]$Keywords, [string]$Name, [string]$Message, [string]$RegKey) {
+function Start-Scan([string]$Keywords, [string]$Name, [string]$Message, [string]$RegKey, [string]$Location) {
     if ($script:ScanMode -eq 'orphan' -and -not $Keywords -and -not $Name) { Start-OrphanScan $Message; return }   # 重新掃描整台電腦
     $script:ScanMode = 'program'
     $ui.KeywordArea.Visibility = 'Visible'
-    if ($Name) { $script:ScanRegKey = $RegKey }   # 換了新的程式才更新；「重新掃描」沿用上一個
+    if ($Name) { $script:ScanRegKey = $RegKey; $script:ScanLocation = $Location; $script:ScanForText = $Keywords }   # 換了新的程式才更新；「重新掃描」沿用上一個
+    elseif ($ui.KeywordBox.Text.Trim() -ne "$script:ScanForText".Trim()) { $script:ScanRegKey = ''; $script:ScanLocation = '' }   # 自己改了搜尋詞，就不是原本那個程式了
     $script:Watch = $null
     $script:WaitFor = $null
-    if ($Keywords) { $ui.KeywordBox.Text = $Keywords }
+    if ($Keywords -or $Name) { $ui.KeywordBox.Text = $Keywords }   # 換新目標時不沿用上一個的搜尋詞
     if ($Name) { $ui.ResultTitle.Text = $Name }
     elseif (-not $ui.ResultTitle.Text) { $ui.ResultTitle.Text = $ui.KeywordBox.Text }
     Show-RemoveView 'results'
     $kw = Get-KeywordList $ui.KeywordBox.Text
     $ui.KeywordWarn.Text = ($kw.Warnings -join "`n")
-    if (-not $kw.Keywords.Count) {
+    if (-not $kw.Keywords.Count -and -not $script:ScanLocation -and -not $script:ScanRegKey) {   # 名稱不能用，但知道安裝資料夾或有追蹤紀錄的話還是要掃
         if (-not $kw.Warnings) { $ui.KeywordWarn.Text = '請在右上角輸入程式名稱。' }
         Set-ResultState $script:G.Info '這個名稱太短或太常見，為了安全沒有掃描。' '#FF9F0A'
         return
@@ -2066,14 +2077,16 @@ function Start-Scan([string]$Keywords, [string]$Name, [string]$Message, [string]
     $ui.LeftoverGrid.ItemsSource = $null
     $script:Leftovers = $null
     $ui.SelSummary.Text = ''
-    if (-not $Message) { $Message = "正在找「$($kw.Keywords -join '、')」留下的東西…" }
+    if (-not $Message) { $who = $kw.Keywords -join '、'; if (-not $who) { $who = $ui.ResultTitle.Text }; $Message = "正在找「$who」留下的東西…" }
     Set-ResultState $script:G.Search "$Message`n大約 30–60 秒"
-    Start-Work -Status '掃描殘留中…' -Arguments @($kw.Keywords, $ui.ResultTitle.Text, "$script:ScanRegKey") -Work {
+    Start-Work -Status '掃描殘留中…' -Arguments @($kw.Keywords, $ui.ResultTitle.Text, "$script:ScanRegKey", "$script:ScanLocation") -Work {
         $k = $args[0]
         # 有安裝追蹤紀錄的話，紀錄裡還在的東西一起列出來
         $t = Find-InstallTrack $args[1] $args[2]
         $ex = @(Get-TrackedLeftovers $t)
-        [pscustomobject]@{ U = @(Find-Uninstallers $k); L = @(Find-Leftovers $k $ex); T = [bool]$t }
+        $u = @(); if (@($k).Count) { $u = @(Find-Uninstallers $k) }   # 沒有關鍵字時不能比對（空的條件會符合全部）
+        elseif ($args[2] -and (Test-Path -LiteralPath "Registry::$($args[2])")) { $u = @([pscustomobject]@{ Name = $args[1] }) }   # 但目標的解除安裝紀錄還在＝還裝著
+        [pscustomobject]@{ U = $u; L = @(Find-Leftovers $k $ex @($args[3]) $args[2]); T = [bool]$t }
     } -Done {
         param($r, $err)
         $ui.BtnScan.IsEnabled = $true
@@ -2082,10 +2095,12 @@ function Start-Scan([string]$Keywords, [string]$Name, [string]$Message, [string]
         if ($res.T) { $script:ScanNote = '已套用安裝追蹤紀錄' } else { $script:ScanNote = '' }
         $un = @($res.U | Where-Object { $_ -and "$($_.Name)" })
         $items = ConvertTo-Base $res.L
+        $off = @($items | Where-Object { -not $_.Selected }).Count
         if ($un.Count) {
             $names = ($un | ForEach-Object { $_.Name } | Select-Object -Unique) -join '、'
             $ui.KeywordWarn.Text = "「$names」還裝著，結果包含程式本體；建議回清單按「徹底移除」"
         }
+        if ($off) { $ui.KeywordWarn.Text = (@("$($ui.KeywordWarn.Text)", "$off 項預設不勾，看過再勾") | Where-Object { $_ }) -join "`n" }
         $script:Leftovers = $items
         $ui.LeftoverGrid.ItemsSource = $items
         Show-CardsIn $ui.LeftoverGrid
@@ -2799,7 +2814,8 @@ $window.Add_Loaded({
         if ($CleanName) {
             Remove-LeftoverAlert $CleanKey
             $ui.NavRemove.IsChecked = $true
-            Start-Scan $CleanKeywords $CleanName '' $CleanKey
+            $t = Get-AlertTarget $CleanKey $CleanLocation $CleanKind
+            Start-Scan $CleanKeywords $CleanName '' $t[0] $t[1]
         }
     })
 $window.Add_Closed({ $timer.Stop() })

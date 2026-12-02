@@ -83,7 +83,7 @@ $icon.Add_DoubleClick({ Open-Clarity })
 # 點通知：直接開啟 Clarity 並掃描那個程式的殘留
 $icon.Add_BalloonTipClicked({
         $a = $script:LastAlert
-        if ($a) { Open-Clarity @('-CleanName', "`"$($a.Name -replace '"', '')`"", '-CleanKeywords', "`"$($a.Keywords -replace '"', '')`"", '-CleanKey', "`"$($a.Key)`"") }
+        if ($a) { Open-Clarity @('-CleanName', "`"$($a.Name -replace '"', '')`"", '-CleanKeywords', "`"$($a.Keywords -replace '"', '')`"", '-CleanKey', "`"$($a.Key)`"", '-CleanLocation', "`"$("$($a.Location)".TrimEnd('\') -replace '"', '')`"", '-CleanKind', "`"$($a.Kind)`"") }
         else { Open-Clarity }
     })
 
@@ -95,9 +95,9 @@ function Start-LeftoverScan($Entry) {
             $kw = @((Get-KeywordList $e.Keywords).Keywords)
             $t = Find-InstallTrack $e.Name $e.Key
             $ex = @(Get-TrackedLeftovers $t)
-            if (-not $kw.Count -and -not $ex.Count) { return }
-            # 只看「已經勾選」的（大型資料夾、共用的東西預設不勾，不算進提醒）
-            @(Find-Leftovers $kw $ex | Where-Object { $_.Selected -and $_.Kind -ne 'Process' })
+            if (-not $kw.Count -and -not $ex.Count -and -not $e.Location) { return }
+            # 大型資料夾、共用的東西、開機服務不算進提醒；依名稱找到的雖然預設不勾，還是要提醒
+            @(Find-Leftovers $kw $ex @($e.Location) | Where-Object { -not $_.Big -and $_.Kind -ne 'Process' -and -not "$($_.Note)".StartsWith('需要你確認') })
         }.ToString())
     [void]$ps.AddArgument($Entry)
     $script:Scan = @{ PS = $ps; H = $ps.BeginInvoke(); Entry = $Entry }
@@ -114,7 +114,7 @@ function Complete-LeftoverScan {
     if (-not $items.Count) { Write-Log "「$($e.Name)」沒有殘留"; Clear-Memory; return }
     $size = ($items | Measure-Object Size -Sum).Sum
     $alert = [pscustomobject]@{
-        Key = $e.Key; Name = $e.Name; Keywords = $e.Keywords; Count = $items.Count; Size = [long]$size
+        Key = $e.Key; Name = $e.Name; Keywords = $e.Keywords; Location = "$($e.Location)"; Kind = "$($e.Kind)"; Count = $items.Count; Size = [long]$size
         SizeText = (Format-Size $size); Date = (Get-Date).ToString('yyyy-MM-dd HH:mm')
     }
     Add-LeftoverAlert $alert

@@ -595,29 +595,89 @@ function Get-ItemId($It) {
 }
 
 # $Extra：安裝追蹤記下來、而且現在還在的項目，會跟關鍵字掃描的結果合併
-function Find-Leftovers([string[]]$Keywords, [object[]]$Extra = @()) {
+# $InstallDirs：解除安裝前就知道的安裝資料夾（登錄紀錄被官方解除安裝刪掉後就查不到了）
+# $OwnKey：這次要移除的程式的解除安裝機碼；只有它和它的安裝資料夾預設勾
+function Find-Leftovers([string[]]$Keywords, [object[]]$Extra = @(), [string[]]$InstallDirs = @(), [string]$OwnKey = '') {
     $found = New-Object System.Collections.Generic.List[object]
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($e in @($Extra)) {
-        if ($e -and $seen.Add((Get-ItemId $e))) { $found.Add($e) }
+    $seen = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
+    $rx = $null   # 沒有關鍵字時保持空的（不要讀到呼叫端的同名變數）
+    # 路徑統一成完整、反斜線、沒有結尾斜線，C:/A/ 和 C:\A 才會被當成同一個。
+    # 只收完整路徑：「.」「C:」這種相對寫法會被解析成目前資料夾，一律不要
+    function ConvertTo-FullPath([string]$P) {
+        $P = "$P".Trim().Trim('"')
+        if ($P -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])') { return '' }
+        try { $P = [IO.Path]::GetFullPath($P) } catch { return '' }
+        $P = $P.TrimEnd('\')
+        if ($P.StartsWith('\\') -and $P -notmatch '^\\\\[^\\]+\\[^\\]+\\[^\\]') { return '' }   # \\server\share 本身是整個分享區，不算
+        $P
     }
-    if (-not @($Keywords).Count) { return Complete-LeftoverItems $found }
-    $rx = Get-KeywordRegex $Keywords
-
-    function Add-Found($Type, $Kind, $Target, $Note, $Key, $Name, $Id) {
-        $it = New-Object Cleaner.Item -Property @{
-            Type = $Type; Kind = $Kind; Target = "$Target"; Note = "$Note"; Key = "$Key"; Name = "$Name"; Selected = $true
+    function ConvertTo-NormPath([string]$P) { (ConvertTo-FullPath $P).ToLower() }
+    foreach ($e in @($Extra)) {
+        if (-not $e) { continue }
+        if ($e.Kind -in 'File', 'Folder') { $fp = ConvertTo-FullPath $e.Target; if ($fp) { $e.Target = $fp } }
+        $id = Get-ItemId $e
+        if (-not $seen.ContainsKey($id)) { $seen[$id] = $e; $found.Add($e) }
+    }
+    # 其他還裝著的程式用到的資料夾：安裝資料夾跟它們重疊（共用、上下層）就不預設勾
+    $others = @(foreach ($root in $script:UninstallRoots) {
+            foreach ($k in (Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+                if ($OwnKey -and $k.Name -ieq $OwnKey) { continue }
+                $l = ConvertTo-NormPath $k.GetValue('InstallLocation')
+                if ($l.Length -gt 3) { $l }
+            }
         }
-        if (-not $seen.Add((Get-ItemId $it))) { return }
+        # Steam、Epic 的遊戲不一定有解除安裝紀錄
+        foreach ($a in @(Get-SteamApps)) { $l = ConvertTo-NormPath $a.Dir; if ($l.Length -gt 3) { $l } }
+        foreach ($f in @(Get-ChildItem -LiteralPath $script:EpicManifestDir -Filter *.item -File -ErrorAction SilentlyContinue)) {
+            try { $l = ConvertTo-NormPath ((Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).InstallLocation); if ($l.Length -gt 3) { $l } } catch { }
+        })
+    # 檔案、資料夾跟其他程式的安裝位置重疊（相同、包含它、在它裡面）：不勾，標成 Big，背景提醒也不算
+    function Set-SharedFlags {
+        foreach ($x in $found) {
+            if ($x.Kind -notin 'File', 'Folder') { continue }
+            $n = ConvertTo-NormPath $x.Target
+            if ($n.Length -le 3) { continue }
+            foreach ($o in $others) {
+                if ($o -eq $n -or $o.StartsWith("$n\") -or $n.StartsWith("$o\")) {
+                    $x.Selected = $false; $x.Big = $true; $x.Note = '⚠ 其他程式也在用這個位置，預設不勾'; break
+                }
+            }
+        }
+    }
+    function Add-InstallDir([string]$Dir, [bool]$Sel) {
+        $Dir = ConvertTo-FullPath $Dir   # 跟追蹤紀錄、名稱掃描的寫法一致才去得了重
+        if ($Dir.Length -le 3 -or -not (Test-Path -LiteralPath $Dir)) { return }
+        # 安裝位置有時被填成 D:\Tools 這種上層資料夾：資料夾名稱要對得上程式名稱才預設勾
+        if ($Sel -and (-not $rx -or (Split-Path -Path $Dir -Leaf) -notmatch $rx)) { $Sel = $false }
+        $i = Get-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
+        if ($i) { Add-FsFound $i '安裝資料夾' $Sel }   # 共用的話最後 Set-SharedFlags 會改成不勾
+    }
+    # 只靠名稱比對到的預設不勾；程式自己的解除安裝紀錄和安裝資料夾才預設勾
+    function Add-Found($Type, $Kind, $Target, $Note, $Key, $Name, $Id, [bool]$Sel = $false) {
+        $it = New-Object Cleaner.Item -Property @{
+            Type = $Type; Kind = $Kind; Target = "$Target"; Note = "$Note"; Key = "$Key"; Name = "$Name"; Selected = $Sel
+        }
+        $id = Get-ItemId $it
+        if ($seen.ContainsKey($id)) {
+            if ($Sel) { $seen[$id].Selected = $true }   # 先被名稱找到、後來確認是安裝資料夾
+            return
+        }
+        $seen[$id] = $it
         $found.Add($it)
     }
-    function Add-FsFound($Info, $Type) {
+    function Add-FsFound($Info, $Type, [bool]$Sel = $false) {
         if (-not (Test-SafePath $Info.FullName)) { return }
         $kind = 'File'
         if ($Info.PSIsContainer) { $kind = 'Folder' }
         if (-not $Type) { if ($kind -eq 'Folder') { $Type = '資料夾' } else { $Type = '檔案' } }
-        Add-Found $Type $kind $Info.FullName ("修改於 " + $Info.LastWriteTime.ToString('yyyy-MM-dd')) '' ''
+        Add-Found $Type $kind $Info.FullName ("修改於 " + $Info.LastWriteTime.ToString('yyyy-MM-dd')) '' '' '' $Sel
     }
+    if (-not @($Keywords).Count) {
+        foreach ($d in @($InstallDirs)) { if ($d) { Add-InstallDir "$d".Trim('"') $true } }
+        Set-SharedFlags
+        return Complete-LeftoverItems $found
+    }
+    $rx = Get-KeywordRegex $Keywords
 
     # 1. 執行中的程式
     foreach ($p in (Get-Process)) {
@@ -705,12 +765,15 @@ function Find-Leftovers([string[]]$Keywords, [object[]]$Extra = @()) {
     Search-Reg 'HKLM:\SOFTWARE\Classes' 1
     Search-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths' 1
     Search-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths' 1
-    $installDirs = @()
+    $dirList = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @($InstallDirs)) { if ($d) { $dirList.Add(@("$d".Trim('"'), $true)) } }
     foreach ($m in (Get-MatchingUninstallKeys $rx)) {
         $dn = $m.Props.DisplayName
         if (-not $dn) { $dn = $m.Key.PSChildName }
-        Add-Found '登錄檔' 'Registry' $m.Key.Name "解除安裝紀錄：$dn" $m.Key.Name ''
-        if ($m.Props.InstallLocation) { $installDirs += "$($m.Props.InstallLocation)".Trim('"') }
+        # 名稱相符不代表是同一套（同公司產品、名稱相近），只有這次的目標才預設勾
+        $own = [bool]$OwnKey -and $m.Key.Name -ieq $OwnKey -and "$($m.Props.DisplayName)|$($m.Key.PSChildName)" -match $rx
+        Add-Found '登錄檔' 'Registry' $m.Key.Name "解除安裝紀錄：$dn" $m.Key.Name '' '' $own
+        if ($m.Props.InstallLocation) { $dirList.Add(@("$($m.Props.InstallLocation)".Trim('"'), [bool]$own)) }
     }
 
     # 7. 檔案與資料夾
@@ -740,9 +803,7 @@ function Find-Leftovers([string[]]$Keywords, [object[]]$Extra = @()) {
     foreach ($d in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
         if ($d.Used -or $d.Free) { Search-Fs $d.Root 2 }
     }
-    foreach ($dir in $installDirs) {
-        if ($dir -and (Test-Path -LiteralPath $dir)) { $i = Get-Item -LiteralPath $dir -Force; if ($i) { Add-FsFound $i '安裝資料夾' } }
-    }
+    foreach ($d in $dirList) { Add-InstallDir $d[0] $d[1] }
 
     # 8. 捷徑（名稱或指向的程式符合都算）
     $shell = $null
@@ -778,6 +839,7 @@ function Find-Leftovers([string[]]$Keywords, [object[]]$Extra = @()) {
         } catch { }
     }
 
+    Set-SharedFlags
     Complete-LeftoverItems $found
 }
 
@@ -785,27 +847,29 @@ function Find-Leftovers([string[]]$Keywords, [object[]]$Extra = @()) {
 function Complete-LeftoverItems($Items) {
     $found = @($Items | ForEach-Object { $_ })
     $regItems = @($found | Where-Object { $_.Kind -eq 'Registry' } | Sort-Object { $_.Target.Length })
-    $regKept = New-Object System.Collections.Generic.List[string]
+    # 子項目併進上層；但上層沒勾、子項目有勾時保留子項目，不然要勾整個上層才清得到
+    $regKept = New-Object System.Collections.Generic.List[object]
     $regDrop = New-Object 'System.Collections.Generic.HashSet[object]'
     foreach ($it in $regItems) {
         $t = $it.Target.TrimEnd('\').ToLower()
         $isChild = $false
-        foreach ($k in $regKept) { if ($t.StartsWith("$k\")) { $isChild = $true; break } }
-        if ($isChild) { [void]$regDrop.Add($it) } else { $regKept.Add($t) }
+        foreach ($k in $regKept) { if ($t.StartsWith("$($k[0])\") -and ($k[1].Selected -or -not $it.Selected)) { $isChild = $true; break } }
+        if ($isChild) { [void]$regDrop.Add($it) } else { $regKept.Add(@($t, $it)) }
     }
     $found = @($found | Where-Object { -not $regDrop.Contains($_) })
     $fsItems = @($found | Where-Object { $_.Kind -in 'File', 'Folder' } | Sort-Object { $_.Target.Length })
-    $kept = New-Object System.Collections.Generic.List[string]
+    $kept = New-Object System.Collections.Generic.List[object]
     $drop = New-Object 'System.Collections.Generic.HashSet[object]'
+    $parentOf = @{}
     foreach ($it in $fsItems) {
         $t = $it.Target.TrimEnd('\').ToLower()
         $isChild = $false
-        foreach ($k in $kept) { if ($t.StartsWith("$k\")) { $isChild = $true; break } }
-        if ($isChild) { [void]$drop.Add($it) } elseif ($it.Kind -eq 'Folder') { $kept.Add($t) }
+        foreach ($k in $kept) { if ($t.StartsWith("$($k[0])\") -and ($k[1].Selected -or -not $it.Selected)) { $isChild = $true; $parentOf[$it] = $k[1]; break } }
+        if ($isChild) { [void]$drop.Add($it) } elseif ($it.Kind -eq 'Folder') { $kept.Add(@($t, $it)) }
     }
     $final = @($found | Where-Object { -not $drop.Contains($_) })
 
-    foreach ($it in $final) {
+    $finish = { param($list) foreach ($it in $list) {
         if ($it.Kind -eq 'Folder') {
             $info = Get-Item -LiteralPath $it.Target -Force -ErrorAction SilentlyContinue
             if ($info -and ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $it.Size = 0; $it.Note = '資料夾連結（只會刪除連結本身）' }
@@ -828,7 +892,11 @@ function Complete-LeftoverItems($Items) {
             $b = Get-ServiceBootInfo $it.Name
             if ($b) { $it.Selected = $false; $it.Note = "需要你確認：$b，刪錯可能無法開機・$($it.Note)" }
         }
-    }
+    } }
+    & $finish $final
+    # 上層後來因為太大或共用變成不勾的話，原本有勾的子項目要放回來
+    $back = @($drop | Where-Object { $_.Selected -and $parentOf[$_] -and -not $parentOf[$_].Selected })
+    if ($back.Count) { & $finish $back; $final += $back }
     # 刪除時一定會被擋下的（開機禁區、Windows 內建服務），掃描結果就不列出來
     $final = @($final | Where-Object {
             $i = $_   # switch 裡的 $_ 會變成 Kind，先存起來
