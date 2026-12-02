@@ -1,0 +1,25 @@
+# 只上傳主程式，其他（測試、打包工具、素材）都留在本機
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/ClarityApp.ps1
+!/CleanerCore.ps1
+!/ClarityMonitor.ps1
+!/ClarityMonitor.vbs
+!/Clarity.ico
+!/Clarity.png
+!/install.ps1
+!/uninstall.ps1
+!/version.txt
+!/repo.txt
+
+# README 用的圖
+!/docs/
+/docs/*
+!/docs/images/
+/docs/images/*
+!/docs/images/hero.png
+!/docs/images/junk.png
+!/docs/images/remove.png
+!/docs/images/restore.png
